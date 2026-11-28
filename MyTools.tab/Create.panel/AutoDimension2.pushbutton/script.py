@@ -46,7 +46,7 @@ from Autodesk.Revit.DB import (
     BuiltInParameter, CurveElement, SketchPlane, Plane,
     ModelLine, Category, GraphicsStyle, GraphicsStyleType,
     TextNote, TextNoteType, ElementTypeGroup,
-    Color,
+    Color, Element,
 )
 try:
     # Unit API. Guarded on its own so a Revit version that renamed any of these
@@ -202,6 +202,22 @@ DIM_INTERIOR_OPENINGS = True
 # openings to join the chain. ~50 cm covers a guide drawn just inside a room.
 INTERIOR_OPENING_NEAR_MM = 500
 
+# Interior chains follow each guide's own direction, so a guide rotated by hand
+# dimensions along it. Crossed walls within this many degrees of square pull
+# the chain exactly square to them (the most common such wall angle wins), so a
+# guide rotated by eye still measures true distances, not oblique ones.
+GUIDE_SNAP_DEG = 3.0
+# Sine of the largest angle between a face normal and the chain that still
+# counts as square. Revit only accepts parallel references in one straight
+# chain, so anything beyond this is measured through a helper line instead.
+PARALLEL_SIN_TOL = 1e-6
+# An angled wall is measured where the guide crosses each of its faces, via a
+# tiny detail line in Revit's <Invisible lines> style. Half its length, in mm.
+HELPER_HALF_MM = 50
+# Comments marker on those helper lines; the next run deletes them together
+# with the old dimensions.
+HELPER_MARK = u"AUTODIM_HELPER"
+
 # Ask which dimension style to use at the start of every run. The type this
 # tool actually places is duplicated from the style you pick and named
 # "AUTODIM - <style>", so several styles can coexist in one model and the
@@ -233,6 +249,91 @@ def ft_to_mm(ft):
 
 
 # --- Silent diagnostic log (writes to a file, never opens the output window) --
+# ---------------------------------------------------------------------------
+# Facade frames. The exterior rows are built in a "frame": the plan turned so
+# one family of facades runs along local X/Y. Frame 0 is the plain plan, and
+# with it active every helper below returns world X/Y unchanged -- so a square
+# building is dimensioned exactly as before. A building with a rotated wing
+# gets one extra frame per wall angle, each dimensioned parallel to its walls.
+# ---------------------------------------------------------------------------
+# Walls whose angles differ by less than this belong to the same frame.
+FRAME_TOL_DEG = 0.05
+
+_AD_FRAME = {"c": 1.0, "s": 0.0, "id": True, "key": u""}
+
+
+def _frame_key(angle):
+    if angle == 0.0:
+        return u""
+    return u"a{}".format(int(round(math.degrees(angle) * 100)))
+
+
+def _set_frame(angle):
+    _AD_FRAME["id"] = (angle == 0.0)
+    _AD_FRAME["c"] = math.cos(angle)
+    _AD_FRAME["s"] = math.sin(angle)
+    _AD_FRAME["key"] = _frame_key(angle)
+
+
+def _lx(p):
+    if _AD_FRAME["id"]:
+        return p.X
+    return p.X * _AD_FRAME["c"] + p.Y * _AD_FRAME["s"]
+
+
+def _ly(p):
+    if _AD_FRAME["id"]:
+        return p.Y
+    return -p.X * _AD_FRAME["s"] + p.Y * _AD_FRAME["c"]
+
+
+def _to_world(lx, ly, z):
+    if _AD_FRAME["id"]:
+        return XYZ(lx, ly, z)
+    c = _AD_FRAME["c"]
+    s = _AD_FRAME["s"]
+    return XYZ(lx * c - ly * s, lx * s + ly * c, z)
+
+
+# Stand-in for a reference Revit cannot be trusted with: a curtain wall's own
+# faces are accepted when the dimension is made and then dropped, which cut the
+# string short at the first curtain wall. Positions carrying it are measured
+# through an invisible helper line at dimensioning time instead.
+_NO_REF = object()
+
+
+def _is_curtain(wall):
+    try:
+        return wall.CurtainGrid is not None
+    except Exception:
+        return False
+
+
+def _type_name(elem):
+    """Name of a type element. Plain ``.Name`` throws on ElementType
+    subclasses (DimensionType, TextNoteType) under IronPython in some Revit
+    builds -- which once left the style picker with nothing to offer -- so
+    fall back to the Element property getter and then the name parameters."""
+    try:
+        return elem.Name
+    except Exception:
+        pass
+    try:
+        return Element.Name.GetValue(elem)
+    except Exception:
+        pass
+    for bip in (BuiltInParameter.SYMBOL_NAME_PARAM,
+                BuiltInParameter.ALL_MODEL_TYPE_NAME):
+        try:
+            prm = elem.get_Parameter(bip)
+            v = prm.AsString() if prm is not None else None
+            if v:
+                return v
+        except Exception:
+            continue
+    return None
+
+
 def _seg_log_path():
     try:
         return os.path.join(os.environ.get("USERPROFILE", ""), "dev",
@@ -427,9 +528,9 @@ def get_faces(elem, axis):
             # Only dimension walls whose faces are perpendicular to this axis —
             # same filter the old geometry code applied via abs(n.X) > 0.9.
             orientation = elem.Orientation
-            if axis == "x" and abs(orientation.X) < 0.7:
+            if axis == "x" and abs(_lx(orientation)) < 0.7:
                 return None, None, None, None  # wall runs E-W, irrelevant for X axis
-            if axis == "y" and abs(orientation.Y) < 0.7:
+            if axis == "y" and abs(_ly(orientation)) < 0.7:
                 return None, None, None, None  # wall runs N-S, irrelevant for Y axis
 
             ext_refs = list(HostObjectUtils.GetSideFaces(elem, ShellLayerType.Exterior))
@@ -442,6 +543,18 @@ def get_faces(elem, axis):
 
             ext_ref = ext_refs[0]
             int_ref = int_refs[0]
+
+            if not _AD_FRAME["id"]:
+                # Rotated frame: a world bbox means nothing here, so read the
+                # two face planes themselves.
+                cs = []
+                for r in (ext_ref, int_ref):
+                    f = elem.GetGeometryObjectFromReference(r)
+                    if not isinstance(f, PlanarFace):
+                        return None, None, None, None
+                    cs.append((r, _lx(f.Origin) if axis == "x" else _ly(f.Origin)))
+                cs.sort(key=lambda it: it[1])
+                return cs[0][0], cs[1][0], cs[0][1], cs[1][1]
 
             # use bbox for coordinates — reliable for axis-aligned walls,
             # no geometry traversal needed
@@ -507,10 +620,10 @@ def get_faces(elem, axis):
                         n = face.FaceNormal
                         if abs(n.Z) > 0.9:
                             continue
-                        if axis == "x" and abs(n.X) > 0.9:
-                            faces.append((ref, face.Origin.X))
-                        elif axis == "y" and abs(n.Y) > 0.9:
-                            faces.append((ref, face.Origin.Y))
+                        if axis == "x" and abs(_lx(n)) > 0.9:
+                            faces.append((ref, _lx(face.Origin)))
+                        elif axis == "y" and abs(_ly(n)) > 0.9:
+                            faces.append((ref, _ly(face.Origin)))
 
             elif isinstance(item, Solid) and item.Faces.Size > 0:
                 for face in item.Faces:
@@ -520,10 +633,10 @@ def get_faces(elem, axis):
                     if ref is None:
                         continue
                     n = face.FaceNormal
-                    if axis == "x" and abs(n.X) > 0.9:
-                        faces.append((ref, face.Origin.X))
-                    elif axis == "y" and abs(n.Y) > 0.9:
-                        faces.append((ref, face.Origin.Y))
+                    if axis == "x" and abs(_lx(n)) > 0.9:
+                        faces.append((ref, _lx(face.Origin)))
+                    elif axis == "y" and abs(_ly(n)) > 0.9:
+                        faces.append((ref, _ly(face.Origin)))
         except Exception as ex:
             if DEBUG:
                 output.print_md(u"   ⚠ scan error: {}".format(str(ex)))
@@ -742,10 +855,10 @@ def _get_opening_refs_geometry(elem, run_axis):
                 n = face.FaceNormal
                 if abs(n.Z) > 0.9:
                     continue
-                if run_axis == "y" and abs(n.Y) > 0.7:
-                    refs.append((ref, face.Origin.Y))
-                elif run_axis == "x" and abs(n.X) > 0.7:
-                    refs.append((ref, face.Origin.X))
+                if run_axis == "y" and abs(_ly(n)) > 0.7:
+                    refs.append((ref, _ly(face.Origin)))
+                elif run_axis == "x" and abs(_lx(n)) > 0.7:
+                    refs.append((ref, _lx(face.Origin)))
     if len(refs) >= 2:
         refs.sort(key=lambda x: x[1])
         return [refs[0], refs[-1]]
@@ -943,7 +1056,7 @@ def _collect_opening_face_refs(wall, run_axis, doors_only=False):
             try:
                 refs_list = list(elem.GetReferences(ref_type))
                 if refs_list:
-                    coord = (pt.Y if run_axis == "y" else pt.X) + sign * half_w
+                    coord = (_ly(pt) if run_axis == "y" else _lx(pt)) + sign * half_w
                     pair.append((refs_list[0], coord))
             except Exception:
                 pass
@@ -1005,7 +1118,7 @@ def _get_wall_end_edge_refs(wall, orient, run_axis):
                         continue
                     for k in (0, 1):
                         p = c.GetEndPoint(k)
-                        v = p.Y if run_axis == "y" else p.X
+                        v = _ly(p) if run_axis == "y" else _lx(p)
                         if lo is None or v < lo:
                             lo = v
                         if hi is None or v > hi:
@@ -1028,7 +1141,7 @@ def _get_wall_end_edge_refs(wall, orient, run_axis):
                     d = (ep1 - ep0).Normalize()
                     if abs(d.Z) < 0.7:
                         continue  # skip horizontal (top/bottom) edges
-                    coord = ep0.Y if run_axis == "y" else ep0.X
+                    coord = _ly(ep0) if run_axis == "y" else _lx(ep0)
                     edges.append((ref, coord))
             except Exception:
                 pass
@@ -1078,7 +1191,7 @@ def _opening_note_type_id():
     try:
         for t in FilteredElementCollector(doc).OfClass(TextNoteType):
             try:
-                if t.Name == name:
+                if _type_name(t) == name:
                     return t.Id
             except Exception:
                 continue
@@ -1241,7 +1354,7 @@ def _dim_type_by_name(name):
     try:
         for t in FilteredElementCollector(doc).OfClass(DimensionType):
             try:
-                if t.Name == name:
+                if _type_name(t) == name:
                     return t
             except Exception:
                 continue
@@ -1252,7 +1365,7 @@ def _dim_type_by_name(name):
             if not isinstance(t, DimensionType):
                 continue
             try:
-                if t.Name == name:
+                if _type_name(t) == name:
                     return t
             except Exception:
                 continue
@@ -1274,7 +1387,9 @@ def _linear_dim_types():
     _glog(u"dimension types in model: {}".format(len(types)))
     for t in types:
         try:
-            name = t.Name
+            name = _type_name(t)
+            if name is None:
+                raise ValueError(u"no readable name")
         except Exception as e:
             _glog(u"  <unnamed type> skipped: {}".format(e))
             continue
@@ -1363,7 +1478,7 @@ def _autodim_dim_type_id():
     base_name = None
     if picked:
         try:
-            base_name = base.Name
+            base_name = _type_name(base)
         except Exception:
             base_name = None
     want = _autodim_type_name(base_name)
@@ -1373,7 +1488,7 @@ def _autodim_dim_type_id():
     try:
         for t in FilteredElementCollector(doc).OfClass(DimensionType):
             try:
-                if t.Name == want:
+                if _type_name(t) == want:
                     if tune:
                         _apply_witness_line_settings(t)
                     return t.Id
@@ -1464,7 +1579,7 @@ def _delete_previous_autodim():
             try:
                 is_autodim = False
                 try:
-                    is_autodim = d.DimensionType.Name.startswith(
+                    is_autodim = (_type_name(d.DimensionType) or u"").startswith(
                         AUTODIM_DIM_TYPE_NAME)
                 except Exception:
                     is_autodim = False
@@ -1479,12 +1594,19 @@ def _delete_previous_autodim():
                        .OfClass(TextNote).ToElements()):
             try:
                 tt = doc.GetElement(tn.GetTypeId())
-                if tt is not None and tt.Name.startswith(u"AUTODIM"):
+                if tt is not None and (_type_name(tt) or u"").startswith(u"AUTODIM"):
                     doc.Delete(tn.Id)
             except Exception:
                 continue
     except Exception:
         pass
+    # Helper lines of angled-wall chains; their dimensions were removed above.
+    for ce in _collect_model_lines():
+        try:
+            if _get_comment(ce) == HELPER_MARK:
+                doc.Delete(ce.Id)
+        except Exception:
+            continue
 
 
 def annotate_opening_heights(all_elems, ext_wall_ids):
@@ -1646,136 +1768,502 @@ def _pick_reference_points(prompt):
         return []
 
 
-def _add_nearby_opening_refs(point, axis, wall_infos, face_pairs):
-    """Append the jamb references of doors / plain wall openings that sit close
-    to this interior guide line, so the chain measures them as well.
+def _dot2(a, b):
+    return a.X * b.X + a.Y * b.Y
 
-    Only walls running PARALLEL to the guide are considered -- those are the
-    ones whose jambs are spread along the axis the chain measures. A wall the
-    guide crosses is already handled by its two faces. Windows are skipped.
 
-    ``face_pairs`` is extended in place; returns how many references were added.
-    """
-    if not DIM_INTERIOR_OPENINGS:
-        return 0
-    near_tol = mm_to_ft(INTERIOR_OPENING_NEAR_MM)
-    guide_perp = point.Y if axis == "x" else point.X
-    added = 0
+def _cross2(a, b):
+    return a.X * b.Y - a.Y * b.X
+
+
+def _unit2(v):
+    """Plan (XY) unit vector of v, or None for a zero / vertical vector."""
+    length = math.sqrt(v.X * v.X + v.Y * v.Y)
+    if length < 1e-9:
+        return None
+    return XYZ(v.X / length, v.Y / length, 0)
+
+
+def _wall_line(wall):
+    """The wall's straight location line, or None (curved / no location)."""
+    try:
+        crv = wall.Location.Curve
+    except Exception:
+        return None
+    if not isinstance(crv, Line):
+        return None
+    return crv
+
+
+def _wall_side_faces(wall):
+    """[(ref, origin, plan_normal)] for the wall's exterior and interior side
+    faces, read from the real face geometry so angled walls are exact.
+    Empty when either face is missing or not planar."""
+    out = []
+    for side in (ShellLayerType.Exterior, ShellLayerType.Interior):
+        try:
+            refs = list(HostObjectUtils.GetSideFaces(wall, side))
+        except Exception:
+            refs = []
+        if not refs:
+            return []
+        ref = refs[0]
+        try:
+            face = wall.GetGeometryObjectFromReference(ref)
+        except Exception:
+            face = None
+        if not isinstance(face, PlanarFace):
+            return []
+        n = _unit2(face.FaceNormal)
+        if n is None:
+            return []
+        out.append((ref, face.Origin, n))
+    return out
+
+
+def _in_guide_range(t, seg_len, tol):
+    return seg_len is None or (-tol <= t <= seg_len + tol)
+
+
+def _guide_crossings(origin, d, seg_len, wall_infos, tol):
+    """Walls the guide line  origin + t*d  runs ACROSS (not along).
+
+    Returns [(wall, plan_orient, [(ref, face_normal, t_face), x2])], where
+    t_face is the distance along the guide to where it meets that face's plane.
+    Any wall angle is handled -- the faces are intersected exactly."""
+    found = []
     for ei in wall_infos:
         wall = ei["element"]
+        if not isinstance(wall, Wall):
+            continue
         try:
-            orient = wall.Orientation
-            if axis == "x":
-                # Guide runs east/west -> parallel walls have a north/south
-                # normal, and their openings' jambs are spread along X.
-                if abs(orient.Y) < 0.7:
-                    continue
-                lo, hi = ei["min_y"], ei["max_y"]
+            ln = _wall_line(wall)
+            orient = _unit2(wall.Orientation)
+            if ln is None or orient is None:
+                continue
+            # A wall running mostly along the guide is not crossed by it (its
+            # openings may still be measured, see _nearby_opening_pairs).
+            if abs(_dot2(orient, d)) < 0.7:
+                continue
+            a = ln.GetEndPoint(0)
+            b = ln.GetEndPoint(1)
+            w = _unit2(b - a)
+            if w is None:
+                continue
+            length = math.sqrt((b.X - a.X) ** 2 + (b.Y - a.Y) ** 2)
+            denom = _cross2(d, w)
+            if abs(denom) < 1e-9:
+                continue
+            ao = a - origin
+            t_c = _cross2(ao, w) / denom       # along the guide
+            s_c = _cross2(ao, d) / denom       # along the wall
+            if s_c < -tol or s_c > length + tol:
+                continue
+            if not _in_guide_range(t_c, seg_len, tol):
+                continue
+            faces = [] if _is_curtain(wall) else _wall_side_faces(wall)
+            if len(faces) < 2:
+                # Curtain walls (and walls whose faces cannot be read) have no
+                # reference Revit keeps: take their two sides from the location
+                # line +/- half the width, measured through helper lines.
+                try:
+                    half = max(wall.Width, 0.0) / 2.0
+                except Exception:
+                    half = 0.0
+                faces = [(_NO_REF, XYZ(a.X + orient.X * half, a.Y + orient.Y * half, 0), orient),
+                         (_NO_REF, XYZ(a.X - orient.X * half, a.Y - orient.Y * half, 0),
+                          orient.Negate())]
+            pts = []
+            for ref, fo, fn in faces:
+                dn = _dot2(d, fn)
+                if abs(dn) < 1e-6:
+                    pts = []
+                    break
+                pts.append((ref, fn, _dot2(fo - origin, fn) / dn))
+            if len(pts) == 2:
+                found.append((wall, orient, pts))
+        except Exception:
+            continue
+    return found
+
+
+def _invisible_line_style():
+    """GraphicsStyle of Revit's built-in <Invisible lines>, or None."""
+    try:
+        cat = doc.Settings.Categories.get_Item(BuiltInCategory.OST_Lines)
+        target = int(BuiltInCategory.OST_InvisibleLines)
+        for sub in cat.SubCategories:
+            if sub.Id.IntegerValue == target:
+                return sub.GetGraphicsStyle(GraphicsStyleType.Projection)
+    except Exception:
+        pass
+    return None
+
+
+def _create_helper_line(pt, n_perp, elev, style):
+    """Tiny invisible detail line square to the chain at pt, so the chain can
+    measure an angled face exactly where the guide crosses it (Revit only puts
+    references parallel to each other into one straight chain). Tagged
+    HELPER_MARK in Comments; the next run removes it with the old dimensions."""
+    h = mm_to_ft(HELPER_HALF_MM)
+    p0 = XYZ(pt.X - n_perp.X * h, pt.Y - n_perp.Y * h, elev)
+    p1 = XYZ(pt.X + n_perp.X * h, pt.Y + n_perp.Y * h, elev)
+    try:
+        mc = doc.Create.NewDetailCurve(view, Line.CreateBound(p0, p1))
+    except Exception as e:
+        _seg_log(u"  helper line FAILED at ({},{}): {}".format(
+            int(round(ft_to_mm(pt.X))), int(round(ft_to_mm(pt.Y))), str(e)))
+        return None
+    if style is not None:
+        try:
+            mc.LineStyle = style
+        except Exception:
+            pass
+    try:
+        p = mc.get_Parameter(BuiltInParameter.ALL_MODEL_INSTANCE_COMMENTS)
+        if p is not None and not p.IsReadOnly:
+            p.Set(HELPER_MARK)
+    except Exception:
+        pass
+    return mc
+
+
+def _solid_faces_along_dir(elem, origin, d):
+    """(ref, t) for the two outermost planar faces of elem whose normals are
+    exactly along d (t = distance along d from origin). Walks GeometryInstances
+    too, so it serves both door families and plain wall openings."""
+    opt = Options()
+    opt.ComputeReferences = True
+    try:
+        geo = elem.get_Geometry(opt)
+    except Exception:
+        geo = None
+    if not geo:
+        return []
+    refs = []
+    stack = [item for item in geo]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, GeometryInstance):
+            try:
+                inst_geo = item.GetInstanceGeometry()
+            except Exception:
+                inst_geo = None
+            if inst_geo:
+                for sub in inst_geo:
+                    stack.append(sub)
+            continue
+        if not isinstance(item, Solid) or item.Faces.Size == 0:
+            continue
+        for face in item.Faces:
+            if not isinstance(face, PlanarFace):
+                continue
+            ref = face.Reference
+            if ref is None:
+                continue
+            n = _unit2(face.FaceNormal)
+            if n is None or abs(_cross2(n, d)) > PARALLEL_SIN_TOL:
+                continue
+            refs.append((ref, _dot2(face.Origin - origin, d)))
+    if len(refs) >= 2:
+        refs.sort(key=lambda item: item[1])
+        return [refs[0], refs[-1]]
+    return []
+
+
+def _door_jambs_along_dir(elem, origin, d):
+    """(ref, t) Left/Right jamb references of a door, t along d from origin.
+    Falls back to the family geometry when the references are missing."""
+    try:
+        loc = elem.Location
+        pt = loc.Point if hasattr(loc, "Point") else loc.Curve.Evaluate(0.5, True)
+    except Exception:
+        return []
+    c = _dot2(pt - origin, d)
+    half_w = _opening_half_width(elem)
+    pair = []
+    for ref_type, sign in ((FamilyInstanceReferenceType.Left, -1.0),
+                           (FamilyInstanceReferenceType.Right, 1.0)):
+        try:
+            refs_list = list(elem.GetReferences(ref_type))
+            if refs_list:
+                pair.append((refs_list[0], c + sign * half_w))
+        except Exception:
+            pass
+    if len(pair) < 2:
+        pair = _solid_faces_along_dir(elem, origin, d)
+    return pair
+
+
+def _nearby_opening_pairs(origin, d, seg_len, wall_infos, tol):
+    """(ref, t) jambs of doors / plain wall openings in walls running ALONG the
+    guide and within INTERIOR_OPENING_NEAR_MM of it, so the chain measures them
+    too. A wall the guide crosses is already handled by its two faces.
+
+    The wall must be exactly parallel to the guide: a jamb that is even
+    slightly off square would make Revit reject the whole chain. Windows are
+    never measured here."""
+    if not DIM_INTERIOR_OPENINGS:
+        return []
+    near_tol = mm_to_ft(INTERIOR_OPENING_NEAR_MM)
+    n_perp = XYZ(-d.Y, d.X, 0)
+    out = []
+    for ei in wall_infos:
+        wall = ei["element"]
+        if not isinstance(wall, Wall):
+            continue
+        try:
+            orient = _unit2(wall.Orientation)
+            if orient is None or abs(_dot2(orient, d)) > PARALLEL_SIN_TOL:
+                continue
+            faces = _wall_side_faces(wall)
+            if len(faces) == 2:
+                s0 = _dot2(faces[0][1] - origin, n_perp)
+                s1 = _dot2(faces[1][1] - origin, n_perp)
+                gap = 0.0 if s0 * s1 <= 0 else min(abs(s0), abs(s1))
             else:
-                if abs(orient.X) < 0.7:
+                ln = _wall_line(wall)
+                if ln is None:
                     continue
-                lo, hi = ei["min_x"], ei["max_x"]
-            # Perpendicular gap between the guide and the wall body (0 when the
-            # guide runs through the wall itself).
-            gap = max(lo - guide_perp, guide_perp - hi, 0.0)
+                mid = ln.Evaluate(0.5, True)
+                gap = max(abs(_dot2(mid - origin, n_perp)) - wall.Width / 2.0, 0.0)
             if gap > near_tol:
                 continue
-            refs = _collect_opening_face_refs(wall, axis, doors_only=True)
-            refs = refs + _wall_opening_face_refs(wall, axis)
-            if not refs:
+            pairs = []
+            for elem in _hosted_openings_map().get(wall.Id.IntegerValue, []):
+                if _is_door_like(elem):
+                    pairs.extend(_door_jambs_along_dir(elem, origin, d))
+            for elem in _wall_openings_map().get(wall.Id.IntegerValue, []):
+                pairs.extend(_solid_faces_along_dir(elem, origin, d))
+            pairs = [p for p in pairs if _in_guide_range(p[1], seg_len, tol)]
+            if not pairs:
                 continue
-            for item in refs:
-                face_pairs.append(item)
-            added += len(refs)
+            out.extend(pairs)
             _seg_log(u"  int opening wall {} gap_mm={} refs={}".format(
-                wall.Id.IntegerValue, int(round(ft_to_mm(gap))), len(refs)))
+                wall.Id.IntegerValue, int(round(ft_to_mm(gap))), len(pairs)))
         except Exception:
             continue
-    return added
+    return out
 
 
-def _interior_dimension_at_point(point, axis, wall_infos, dims_to_adjust, index):
-    """Dimension every wall face crossed by one user-selected reference line."""
-    face_pairs = []
-    crossed = []
-    tolerance = mm_to_ft(INTERSECT_TOL_MM)
+# Interior guides that produced no dimension this run: [(label, reason)].
+_AD_INT_SKIPPED = []
 
-    for ei in wall_infos:
-        wall = ei["element"]
-        try:
-            orient = wall.Orientation
-            if axis == "x":
-                # A horizontal reference line crosses walls running north/south.
-                if abs(orient.X) < 0.7:
-                    continue
-                if point.Y < ei["min_y"] - tolerance or point.Y > ei["max_y"] + tolerance:
-                    continue
-            else:
-                # A vertical reference line crosses walls running east/west.
-                if abs(orient.Y) < 0.7:
-                    continue
-                if point.X < ei["min_x"] - tolerance or point.X > ei["max_x"] + tolerance:
-                    continue
 
-            ref_lo, ref_hi, c_lo, c_hi = get_faces(wall, axis)
-            if ref_lo is None or ref_hi is None:
+def _int_skip(label, reason):
+    _AD_INT_SKIPPED.append((label, reason))
+    _seg_log(u"  int {} SKIPPED: {}".format(label, reason))
+
+
+def _interior_chain(origin, d, seg_len, wall_infos, dims_to_adjust, label, elev):
+    """Dimension every wall face crossed by one interior guide.
+
+    The guide is the line  origin + t*d , limited to 0 <= t <= seg_len (None =
+    unbounded). d may point in any plan direction, so a rotated guide makes a
+    chain in its own direction. Faces square to the chain are referenced
+    directly; an angled wall is measured where the guide crosses its faces,
+    through an invisible helper line (see _create_helper_line)."""
+    tol = mm_to_ft(INTERSECT_TOL_MM)
+    d = _unit2(d)
+    if d is None:
+        return 0
+
+    crossings = _guide_crossings(origin, d, seg_len, wall_infos, tol)
+
+    # Turn the chain square to the walls it crosses: a guide rotated by eye is
+    # never exact. Among the crossed walls within GUIDE_SNAP_DEG of the guide,
+    # the wall angle shared by the most of them wins; on a tie, the one whose
+    # wall sits nearest the middle of the guide.
+    snap_sin = math.sin(math.radians(GUIDE_SNAP_DEG))
+    t_mid = seg_len / 2.0 if seg_len is not None else 0.0
+    groups = []   # [orient, count, distance of nearest member from t_mid]
+    for unused_w, o, pts in crossings:
+        if abs(_cross2(o, d)) > snap_sin:
+            continue
+        o = o if _dot2(o, d) > 0 else o.Negate()
+        dist = abs((pts[0][2] + pts[1][2]) / 2.0 - t_mid)
+        for grp in groups:
+            if abs(_cross2(grp[0], o)) <= PARALLEL_SIN_TOL:
+                grp[1] += 1
+                grp[2] = min(grp[2], dist)
+                break
+        else:
+            groups.append([o, 1, dist])
+    if groups:
+        groups.sort(key=lambda grp: (-grp[1], grp[2]))
+        target = groups[0][0]
+        if abs(_cross2(target, d)) > 1e-12:
+            d = target
+            crossings = _guide_crossings(origin, d, seg_len, wall_infos, tol)
+
+    runs = _split_runs(crossings, d)
+    if len(runs) <= 1:
+        return _build_chain(origin, d, seg_len, crossings, wall_infos,
+                            dims_to_adjust, label, elev)
+
+    # The guide passes from one wall angle into another (e.g. from the square
+    # part of the building into a rotated wing). One straight dimension cannot
+    # be square to both, so each stretch gets its own chain, square to its own
+    # walls, centred on the stretch of guide it came from.
+    created = 0
+    for k, (fam, run) in enumerate(runs):
+        sub = u"{}.{}".format(label, k + 1)
+        ts = [t for unused_w, unused_o, pts in run for unused_r, unused_n, t in pts]
+        centre = origin.Add(d.Multiply((min(ts) + max(ts)) / 2.0))
+        run_infos = [{"element": w} for w, unused_o, unused_p in run]
+        rc = _guide_crossings(centre, fam, None, run_infos, tol)
+        if not rc:
+            _int_skip(sub, u"its walls are not crossed square to them")
+            continue
+        us = [t for unused_w, unused_o, pts in rc for unused_r, unused_n, t in pts]
+        start = centre.Add(fam.Multiply(min(us)))
+        length = max(us) - min(us)
+        rc = _guide_crossings(start, fam, length, run_infos, tol)
+        _seg_log(u"  int {} split: {} wall(s) dir=({:.4f},{:.4f})".format(
+            sub, len(run), fam.X, fam.Y))
+        created += _build_chain(start, fam, length, rc, wall_infos,
+                                dims_to_adjust, sub, elev)
+    return created
+
+
+def _split_runs(crossings, d):
+    """Group the crossed walls, in order along the guide, into stretches that
+    share one wall angle: [(chain direction, [crossing, ...])].
+
+    A lone wall at a different angle inside a stretch (one slanted wall in a
+    square run) does not start a stretch of its own: it joins its neighbours
+    and is measured through a helper line. Only a stretch of two or more walls
+    at a new angle turns the chain."""
+    def _mid(c):
+        return (c[2][0][2] + c[2][1][2]) / 2.0
+
+    runs = []
+    for c in sorted(crossings, key=_mid):
+        o = c[1] if _dot2(c[1], d) > 0 else c[1].Negate()
+        if runs and abs(_cross2(runs[-1][0], o)) <= PARALLEL_SIN_TOL:
+            runs[-1][1].append(c)
+        else:
+            runs.append([o, [c]])
+    changed = True
+    while changed and len(runs) > 1:
+        changed = False
+        for i, run in enumerate(runs):
+            if len(run[1]) != 1:
                 continue
-            face_pairs.append((ref_lo, c_lo))
-            face_pairs.append((ref_hi, c_hi))
-            crossed.append(ei)
-        except Exception:
-            continue
+            if 0 < i < len(runs) - 1 and \
+                    abs(_cross2(runs[i - 1][0], runs[i + 1][0])) <= PARALLEL_SIN_TOL:
+                runs[i - 1][1].extend(run[1] + runs[i + 1][1])
+                del runs[i:i + 2]
+            elif i > 0:
+                runs[i - 1][1].extend(run[1])
+                del runs[i]
+            else:
+                runs[i + 1][1][:0] = run[1]
+                del runs[i]
+            changed = True
+            break
+    return [(o, cs) for o, cs in runs]
 
-    n_open = _add_nearby_opening_refs(point, axis, wall_infos, face_pairs)
 
-    if len(face_pairs) < 2:
-        if DEBUG:
-            output.print_md(u"   ⏭ Interior {} point: fewer than two wall faces".format(axis))
+def _build_chain(origin, d, seg_len, crossings, wall_infos, dims_to_adjust,
+                 label, elev):
+    """One straight dimension along  origin + t*d  through the given crossed
+    walls, plus the nearby openings (see _interior_chain)."""
+    tol = mm_to_ft(INTERSECT_TOL_MM)
+    n_perp = XYZ(-d.Y, d.X, 0)
+
+    # (t, ref or None, is_helper, owner wall id). ref None = needs a helper
+    # line at t. Owner is None for opening jambs.
+    items = []
+    for wall, unused_o, pts in crossings:
+        for ref, fn, t in pts:
+            if ref is not _NO_REF and abs(_cross2(fn, d)) <= PARALLEL_SIN_TOL:
+                items.append((t, ref, False, wall.Id.IntegerValue))
+            else:
+                items.append((t, None, True, wall.Id.IntegerValue))
+    for ref, t in _nearby_opening_pairs(origin, d, seg_len, wall_infos, tol):
+        items.append((t, ref, False, None))
+
+    if len(items) < 2:
+        _int_skip(label, u"crosses fewer than two wall faces")
         return 0
 
-    face_pairs.sort(key=lambda item: item[1])
-    deduped = []
-    # Merge near-coincident faces (e.g. two walls meeting at a T-junction) so the
-    # interior chain never emits a 0-length (or micro) segment. Kept below the
-    # thinnest real wall (~125 mm) so a wall's own two faces are never merged.
+    # Merge near-coincident positions (e.g. two walls meeting at a T-junction)
+    # so the chain never has a 0-length segment; a real face wins over a
+    # helper. Kept below the thinnest real wall so a wall's own two faces are
+    # never merged.
+    items.sort(key=lambda item: item[0])
     dedup_tolerance = mm_to_ft(50)
-    for ref, coord in face_pairs:
-        if not deduped or abs(coord - deduped[-1][1]) > dedup_tolerance:
-            deduped.append((ref, coord))
-
+    deduped = []
+    for item in items:
+        if deduped and abs(item[0] - deduped[-1][0]) <= dedup_tolerance:
+            if deduped[-1][2] and not item[2]:
+                deduped[-1] = item
+            continue
+        deduped.append(item)
     if len(deduped) < 2:
+        _int_skip(label, u"crosses fewer than two wall faces")
+        return 0
+    owners = set(it[3] for it in deduped)
+    if len(deduped) == 2 and len(owners) == 1 and None not in owners:
+        # Only one wall's own two faces: a lone thickness says nothing useful.
+        _int_skip(label, u"only measures one wall's thickness")
         return 0
 
-    # A wall's own two faces sit exactly one thickness apart, so leaving both in
-    # the chain reports wall thicknesses as if they were rooms. Collapse them
-    # with the same filter the exterior tiers use.
-    n_before = len(deduped)
-    if FILTER_INTERIOR_THICKNESS and crossed:
-        ttol = _max_wall_thickness(crossed) * 1.1
-        deduped = _drop_thickness_refs(deduped, ttol)
-        if len(deduped) < 2:
-            return 0
+    style = _invisible_line_style() if any(it[2] for it in deduped) else None
+    helpers = []
+    pairs = []
+    for t, ref, is_helper, unused_owner in deduped:
+        if is_helper:
+            pt = origin.Add(d.Multiply(t))
+            mc = _create_helper_line(pt, n_perp, elev, style)
+            if mc is None:
+                continue
+            helpers.append(mc)
+            ref = mc.GeometryCurve.Reference
+        pairs.append((ref, t))
 
-    refs = [ref for ref, unused_coord in deduped]
-    low = deduped[0][1]
-    high = deduped[-1][1]
-    _seg_log(u"  int dim axis={} at_perp_mm={} faces={}->{} openings={} "
-             u"low_mm={} high_mm={}".format(
-                 axis, int(round(ft_to_mm(point.X if axis == "y" else point.Y))),
-                 n_before, len(deduped), n_open, int(round(ft_to_mm(low))),
-                 int(round(ft_to_mm(high)))))
-    if axis == "x":
-        p0 = XYZ(low, point.Y, 0)
-        p1 = XYZ(high, point.Y, 0)
-    else:
-        p0 = XYZ(point.X, low, 0)
-        p1 = XYZ(point.X, high, 0)
+    n_before = len(pairs)
+    if FILTER_INTERIOR_THICKNESS and crossings:
+        ttol = _max_wall_thickness(
+            [{"element": w} for w, unused_o, unused_p in crossings]) * 1.1
+        pairs = _drop_thickness_refs(pairs, ttol)
 
-    dim = make_dim(refs, p0, p1, "interior-{}-{}".format(axis, index))
+    dim = None
+    if len(pairs) >= 2:
+        low = pairs[0][1]
+        high = pairs[-1][1]
+        _seg_log(u"  int dim {} dir=({:.4f},{:.4f}) faces={}->{} angled={} "
+                 u"low_mm={} high_mm={}".format(
+                     label, d.X, d.Y, n_before, len(pairs), len(helpers),
+                     int(round(ft_to_mm(low))), int(round(ft_to_mm(high)))))
+        a = origin.Add(d.Multiply(low))
+        b = origin.Add(d.Multiply(high))
+        dim = make_dim([ref for ref, unused_t in pairs],
+                       XYZ(a.X, a.Y, 0), XYZ(b.X, b.Y, 0),
+                       u"interior-{}".format(label))
     if dim:
         dims_to_adjust.append(dim)
         return 1
+    _seg_log(u"  int dim {} FAILED ({} refs)".format(label, len(pairs)))
+    _int_skip(label, u"Revit refused the chain")
+    for mc in helpers:
+        try:
+            doc.Delete(mc.Id)
+        except Exception:
+            pass
     return 0
+
+
+def _interior_dimension_at_point(point, axis, wall_infos, dims_to_adjust, index):
+    """Dimension every wall face crossed by one user-selected reference line
+    (horizontal for axis "x", vertical for "y") through point."""
+    if axis == "x":
+        origin, d = XYZ(0, point.Y, 0), XYZ(1, 0, 0)
+    else:
+        origin, d = XYZ(point.X, 0, 0), XYZ(0, 1, 0)
+    return _interior_chain(origin, d, None, wall_infos, dims_to_adjust,
+                           u"{}-{}".format(axis, index), _level_elevation())
 
 
 def make_interior_dimensions(horizontal_points, vertical_points, wall_infos, dims_to_adjust):
@@ -1830,16 +2318,23 @@ def _find_exterior_face_refs(all_elems, axis):
             continue
         try:
             orient = ei["element"].Orientation
-            if axis == "x" and abs(orient.X) < 0.7:
+            if axis == "x" and abs(_lx(orient)) < 0.7:
                 continue
-            if axis == "y" and abs(orient.Y) < 0.7:
+            if axis == "y" and abs(_ly(orient)) < 0.7:
                 continue
         except Exception:
             continue
 
-        ref_lo, ref_hi, c_lo, c_hi = get_faces(ei["element"], axis)
-        if ref_lo is None:
-            continue
+        if _is_curtain(ei["element"]):
+            ref_lo = ref_hi = _NO_REF
+            if axis == "x":
+                c_lo, c_hi = ei["min_x"], ei["max_x"]
+            else:
+                c_lo, c_hi = ei["min_y"], ei["max_y"]
+        else:
+            ref_lo, ref_hi, c_lo, c_hi = get_faces(ei["element"], axis)
+            if ref_lo is None:
+                continue
 
         if axis == "x":
             perp_lo, perp_hi = ei["min_y"], ei["max_y"]
@@ -1893,6 +2388,28 @@ def _wall_thickness_ft(elem):
     except Exception:
         pass
     return None
+
+
+def _angled_wall_band(wall):
+    """(start, unit dir, unit normal, length, half width) of a straight wall
+    that is NOT square to the plan axes, else None. Square walls keep using
+    their bounding box, which is exact for them."""
+    ln = _wall_line(wall)
+    if ln is None:
+        return None
+    w = _unit2(ln.Direction)
+    if w is None:
+        return None
+    if min(abs(w.X), abs(w.Y)) < math.sin(math.radians(FRAME_TOL_DEG)):
+        return None
+    try:
+        half = max(wall.Width, 0.0) / 2.0
+    except Exception:
+        half = 0.0
+    a = ln.GetEndPoint(0)
+    b = ln.GetEndPoint(1)
+    length = math.sqrt((b.X - a.X) ** 2 + (b.Y - a.Y) ** 2)
+    return a, w, XYZ(-w.Y, w.X, 0), length, half
 
 
 def _compute_exterior_wall_ids_footprint(all_elems):
@@ -1956,6 +2473,31 @@ def _compute_exterior_wall_ids_footprint(all_elems):
     cells_of = {}
     for ei in walls:
         wid = ei["element"].Id.IntegerValue
+        band = _angled_wall_band(ei["element"])
+        if band is not None:
+            # An angled wall's bounding box is a fat rectangle that buries the
+            # walls behind it (a 22 m wall at 7 degrees -> a 2.7 m wide box),
+            # so mark only the cells under its real, rotated footprint.
+            a, w, n, length, half = band
+            half = max(half, step)   # >= 2 cells thick: no diagonal leaks
+            own = set()
+            ds = step / 2.0
+            ns = int(math.ceil(length / ds)) + 1
+            nt = max(2, int(math.ceil(2.0 * half / ds)) + 1)
+            for k in range(ns + 1):
+                sv = min(length, k * ds)
+                for m in range(nt):
+                    tv = -half + 2.0 * half * m / (nt - 1)
+                    x = a.X + w.X * sv + n.X * tv
+                    y = a.Y + w.Y * sv + n.Y * tv
+                    i = int(math.floor((x - min_x) / step))
+                    j = int(math.floor((y - min_y) / step))
+                    if 0 <= i < nx and 0 <= j < ny:
+                        own.add((i, j))
+            for (i, j) in own:
+                solid[i][j] = True
+            cells_of.setdefault(wid, []).extend(list(own))
+            continue
         i0 = int(math.floor((ei["min_x"] - min_x) / step))
         i1 = int(math.ceil((ei["max_x"] - min_x) / step))
         j0 = int(math.floor((ei["min_y"] - min_y) / step))
@@ -2137,12 +2679,14 @@ def _dedupe_dimension_pairs(pairs):
     """Sort reference/coordinate pairs and remove coincident references."""
     if not pairs:
         return []
-    pairs = sorted(pairs, key=lambda item: item[1])
+    pairs = sorted(pairs, key=lambda item: (item[1], item[0] is _NO_REF))
     tolerance = mm_to_ft(1)
     result = []
     for ref, coord in pairs:
         if not result or abs(coord - result[-1][1]) > tolerance:
             result.append((ref, coord))
+        elif result[-1][0] is _NO_REF and ref is not _NO_REF:
+            result[-1] = (ref, coord)
     return result
 
 
@@ -2182,9 +2726,9 @@ def _continuous_exterior_pairs(all_elems, ext_wall_ids, axis, include_openings,
         try:
             orient = wall.Orientation
             runs_on_axis = (
-                axis == "x" and abs(orient.Y) > 0.7
+                axis == "x" and abs(_ly(orient)) > 0.7
             ) or (
-                axis == "y" and abs(orient.X) > 0.7
+                axis == "y" and abs(_lx(orient)) > 0.7
             )
             if not runs_on_axis:
                 continue
@@ -2199,6 +2743,13 @@ def _continuous_exterior_pairs(all_elems, ext_wall_ids, axis, include_openings,
                 if w_side != side:
                     continue
 
+            if _is_curtain(wall):
+                # Its ends, measured through helper lines (see _NO_REF).
+                if axis == "x":
+                    detail_pairs.extend([(_NO_REF, ei["min_x"]), (_NO_REF, ei["max_x"])])
+                else:
+                    detail_pairs.extend([(_NO_REF, ei["min_y"]), (_NO_REF, ei["max_y"])])
+                continue
             # End edges preserve every break in the continuous exterior line.
             detail_pairs.extend(_get_wall_end_edge_refs(wall, orient, axis))
             if include_openings:
@@ -2247,9 +2798,9 @@ def _facade_segment_pairs(all_elems, ext_wall_ids, axis, side, perp_mid):
         try:
             orient = wall.Orientation
             runs_on_axis = (
-                axis == "x" and abs(orient.Y) > 0.7
+                axis == "x" and abs(_ly(orient)) > 0.7
             ) or (
-                axis == "y" and abs(orient.X) > 0.7
+                axis == "y" and abs(_lx(orient)) > 0.7
             )
             if not runs_on_axis:
                 continue
@@ -2263,6 +2814,10 @@ def _facade_segment_pairs(all_elems, ext_wall_ids, axis, side, perp_mid):
                 if ("min" if wc < perp_mid else "max") != side:
                     continue
             pieces.append({"c_lo": c_lo, "c_hi": c_hi, "perp": wc})
+            if _is_curtain(wall):
+                endrefs.append((_NO_REF, c_lo))
+                endrefs.append((_NO_REF, c_hi))
+                continue
             for ref, coord in _get_wall_end_edge_refs(wall, orient, axis):
                 endrefs.append((ref, coord))
         except Exception:
@@ -2368,8 +2923,9 @@ def make_continuous_exterior_chains(all_elems, ext_wall_ids, dims_to_adjust):
 # Click 2: read each guide line's position and place the matching dimension tier
 #          along it, then delete the guide lines.
 
-def _guide_comment(axis, tier, side):
-    return u"{}|{}|{}|{}".format(GUIDE_MARK, axis, tier, side)
+def _guide_comment(axis, tier, side, fkey=u""):
+    c = u"{}|{}|{}|{}".format(GUIDE_MARK, axis, tier, side)
+    return c + u"|" + fkey if fkey else c
 
 
 def _get_comment(elem):
@@ -2392,8 +2948,9 @@ def _get_comment(elem):
 #   exterior: AUTODIM_GUIDE_<axis>_<tier>_<side>   e.g. AUTODIM_GUIDE_x_1_min
 #   interior: AUTODIM_IGUIDE_<axis>                e.g. AUTODIM_IGUIDE_x
 
-def _guide_style_name(axis, tier, side):
-    return u"{}_{}_{}_{}".format(GUIDE_MARK, axis, tier, side)
+def _guide_style_name(axis, tier, side, fkey=u""):
+    n = u"{}_{}_{}_{}".format(GUIDE_MARK, axis, tier, side)
+    return n + u"_" + fkey if fkey else n
 
 
 def _iguide_style_name(axis):
@@ -2596,12 +3153,55 @@ def _touches_envelope(bb, env):
 
 # Cached per run so the four sides do not re-collect the same elements. Reset
 # alongside the hosted-openings cache at the start of each command.
-_AD_PROTRUSION_CACHE = None
+_AD_PROTRUSION_CACHE = {}
 
 
 def _reset_protrusion_cache():
-    global _AD_PROTRUSION_CACHE
-    _AD_PROTRUSION_CACHE = None
+    _AD_PROTRUSION_CACHE.clear()
+    try:
+        _AD_BLD_EXTENT_CACHE.clear()
+    except NameError:
+        pass
+
+
+def _local_extent(elem):
+    """(min_lx, max_lx, min_ly, max_ly) of elem's real solid geometry in the
+    current frame, or None. A world bounding box of a rotated element is too
+    big once turned into the frame, so the edges themselves are measured."""
+    opt = Options()
+    try:
+        geo = elem.get_Geometry(opt)
+    except Exception:
+        geo = None
+    if not geo:
+        return None
+    xs = []
+    ys = []
+    stack = [item for item in geo]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, GeometryInstance):
+            try:
+                inst = item.GetInstanceGeometry()
+            except Exception:
+                inst = None
+            if inst:
+                for sub in inst:
+                    stack.append(sub)
+            continue
+        if not isinstance(item, Solid) or item.Edges.Size == 0:
+            continue
+        for edge in item.Edges:
+            try:
+                pts = edge.Tessellate()
+            except Exception:
+                continue
+            for q in pts:
+                xs.append(_lx(q))
+                ys.append(_ly(q))
+    if not xs:
+        return None
+    return min(xs), max(xs), min(ys), max(ys)
 
 
 def _protruding_envelope(exterior_elems):
@@ -2611,14 +3211,14 @@ def _protruding_envelope(exterior_elems):
     ``AVOID_PROTRUDING_ELEMENTS`` off, or when nothing overhangs, the values are
     the wall envelope unchanged -- so guides land exactly where they always did.
     """
-    global _AD_PROTRUSION_CACHE
-    if _AD_PROTRUSION_CACHE is not None:
-        return _AD_PROTRUSION_CACHE
+    fkey = _AD_FRAME["key"]
+    if fkey in _AD_PROTRUSION_CACHE:
+        return _AD_PROTRUSION_CACHE[fkey]
 
     env = _wall_envelope(exterior_elems)
     out = dict(env)
     if not AVOID_PROTRUDING_ELEMENTS:
-        _AD_PROTRUSION_CACHE = out
+        _AD_PROTRUSION_CACHE[fkey] = out
         return out
 
     hits = 0
@@ -2629,23 +3229,33 @@ def _protruding_envelope(exterior_elems):
         except Exception:
             continue
         for e in elems:
-            try:
-                bb = e.get_BoundingBox(view) or e.get_BoundingBox(None)
-            except Exception:
-                bb = None
-            if bb is None or not _touches_envelope(bb, env):
+            if _AD_FRAME["id"]:
+                try:
+                    bb = e.get_BoundingBox(view) or e.get_BoundingBox(None)
+                except Exception:
+                    bb = None
+                if bb is None:
+                    continue
+                ext = (bb.Min.X, bb.Max.X, bb.Min.Y, bb.Max.Y)
+            else:
+                ext = _local_extent(e)
+                if ext is None:
+                    continue
+            # Same test as _touches_envelope, in frame coordinates.
+            if ext[1] < env["min_x"] or ext[0] > env["max_x"] \
+                    or ext[3] < env["min_y"] or ext[2] > env["max_y"]:
                 continue
-            if (bb.Min.X < out["min_x"] or bb.Max.X > out["max_x"]
-                    or bb.Min.Y < out["min_y"] or bb.Max.Y > out["max_y"]):
+            if (ext[0] < out["min_x"] or ext[1] > out["max_x"]
+                    or ext[2] < out["min_y"] or ext[3] > out["max_y"]):
                 hits += 1
-            out["min_x"] = min(out["min_x"], bb.Min.X)
-            out["max_x"] = max(out["max_x"], bb.Max.X)
-            out["min_y"] = min(out["min_y"], bb.Min.Y)
-            out["max_y"] = max(out["max_y"], bb.Max.Y)
+            out["min_x"] = min(out["min_x"], ext[0])
+            out["max_x"] = max(out["max_x"], ext[1])
+            out["min_y"] = min(out["min_y"], ext[2])
+            out["max_y"] = max(out["max_y"], ext[3])
 
-    _glog(u"protrusions: {} overhanging elems; walls "
+    _glog(u"protrusions frame '{}': {} overhanging elems; walls "
           u"x[{},{}] y[{},{}] -> guides x[{},{}] y[{},{}] (mm)".format(
-              hits,
+              fkey, hits,
               int(round(ft_to_mm(env["min_x"]))),
               int(round(ft_to_mm(env["max_x"]))),
               int(round(ft_to_mm(env["min_y"]))),
@@ -2654,11 +3264,11 @@ def _protruding_envelope(exterior_elems):
               int(round(ft_to_mm(out["max_x"]))),
               int(round(ft_to_mm(out["min_y"]))),
               int(round(ft_to_mm(out["max_y"])))))
-    _AD_PROTRUSION_CACHE = out
+    _AD_PROTRUSION_CACHE[fkey] = out
     return out
 
 
-def _exterior_tier_geometry(all_elems, ext_wall_ids, axis):
+def _exterior_tier_geometry(all_elems, ext_wall_ids, axis, bld=None):
     """Shared geometry for both guide creation and dimensioning along one axis.
 
     Returns a dict (c_min, c_max, perp_base, tier1/tier2/overall ref pairs) or
@@ -2709,8 +3319,10 @@ def _exterior_tier_geometry(all_elems, ext_wall_ids, axis):
 
     return {
         "axis": axis,
-        "c_min": tier2[0][1],
-        "c_max": tier2[-1][1],
+        "c_min": min(tier2[0][1], bld[0]) if bld else tier2[0][1],
+        "c_max": max(tier2[-1][1], bld[1]) if bld else tier2[-1][1],
+        "bld": bld,
+        "perp_mid": perp_mid,
         "perp_min": perp_min,
         "perp_max": perp_max,
         "guide_min": guide_min,
@@ -2726,29 +3338,237 @@ def _exterior_tier_geometry(all_elems, ext_wall_ids, axis):
     }
 
 
+def _angle90(v):
+    """Plan angle of v folded into [0, 90deg): walls square to each other share it."""
+    return math.atan2(v.Y, v.X) % (math.pi / 2.0)
+
+
+def _angle_gap90(a, b):
+    d = abs(a - b) % (math.pi / 2.0)
+    return min(d, math.pi / 2.0 - d)
+
+
+def _exterior_frames(all_elems, ext_wall_ids):
+    """Wall angles of the facades, one per family of square-to-each-other
+    exterior walls (radians, frame 0 first when present). Each angle comes
+    from the longest wall of its family; one within FRAME_TOL_DEG of square is
+    snapped to exactly 0 so a square plan keeps its plain X/Y frame."""
+    tol = math.radians(FRAME_TOL_DEG)
+    walls = []
+    for ei in all_elems:
+        wall = ei["element"]
+        if not isinstance(wall, Wall) or wall.Id.IntegerValue not in ext_wall_ids:
+            continue
+        ln = _wall_line(wall)
+        if ln is None:
+            continue
+        walls.append((ln.Length, _angle90(ln.Direction)))
+    walls.sort(key=lambda w: -w[0])
+    reps = []
+    for unused_len, ang in walls:
+        if any(_angle_gap90(ang, r) <= tol for r in reps):
+            continue
+        reps.append(ang)
+    reps = [0.0 if _angle_gap90(r, 0.0) <= tol else r for r in reps]
+    reps.sort(key=lambda r: (r != 0.0, r))
+    return reps or [0.0]
+
+
+def _wall_extent(wall):
+    """(min_lx, max_lx, min_ly, max_ly) of a wall in the active frame. Falls
+    back to the location line widened by the wall width when the wall has no
+    solid of its own (a curtain wall is only panels + mullions)."""
+    ext = _local_extent(wall)
+    if ext is not None:
+        return ext
+    ln = _wall_line(wall)
+    if ln is None:
+        return None
+    try:
+        half = max(wall.Width, 0.0) / 2.0
+    except Exception:
+        half = 0.0
+    n = _unit2(wall.Orientation) or XYZ(0, 0, 0)
+    pts = []
+    for k in (0, 1):
+        q = ln.GetEndPoint(k)
+        for sgn in (-1.0, 1.0):
+            pts.append(XYZ(q.X + n.X * half * sgn, q.Y + n.Y * half * sgn, 0))
+    xs = [_lx(q) for q in pts]
+    ys = [_ly(q) for q in pts]
+    return min(xs), max(xs), min(ys), max(ys)
+
+
+# (frame key, axis) -> (lo, hi) of the whole building; reset each command.
+_AD_BLD_EXTENT_CACHE = {}
+
+
+def _building_extent(all_elems, ext_wall_ids, axis):
+    """(lo, hi) of ALL exterior walls, at every angle, along ``axis`` of the
+    active frame: where the building really starts and ends when measured
+    parallel to this frame's facades. The overall row always spans this, so it
+    reaches a corner even when that corner belongs to a wall at another angle."""
+    key = (_AD_FRAME["key"], axis)
+    if key in _AD_BLD_EXTENT_CACHE:
+        return _AD_BLD_EXTENT_CACHE[key]
+    lo = hi = None
+    for ei in all_elems:
+        wall = ei["element"]
+        if not isinstance(wall, Wall) or wall.Id.IntegerValue not in ext_wall_ids:
+            continue
+        ext = _wall_extent(wall)
+        if ext is None:
+            continue
+        a, b = (ext[0], ext[1]) if axis == "x" else (ext[2], ext[3])
+        lo = a if lo is None else min(lo, a)
+        hi = b if hi is None else max(hi, b)
+    out = (lo, hi) if lo is not None else None
+    _AD_BLD_EXTENT_CACHE[key] = out
+    return out
+
+
+def _frame_elems(all_elems, angle):
+    """Wall infos belonging to the frame at ``angle``, with min/max_x/y in the
+    frame's own coordinates. Must be called with that frame active.
+
+    Frame 0 hands back the original infos (world bbox, exactly as before) but
+    without walls at another angle, which could never share its chains. Curved
+    walls stay in frame 0, as they always were."""
+    tol = math.radians(FRAME_TOL_DEG)
+    out = []
+    for ei in all_elems:
+        wall = ei["element"]
+        ln = _wall_line(wall) if isinstance(wall, Wall) else None
+        if ln is None:
+            if angle == 0.0:
+                out.append(ei)
+            continue
+        if _angle_gap90(_angle90(ln.Direction), angle) > tol:
+            continue
+        if angle == 0.0:
+            out.append(ei)
+            continue
+        ext = _wall_extent(wall)
+        if ext is None:
+            continue
+        info = dict(ei)
+        info["min_x"], info["max_x"], info["min_y"], info["max_y"] = ext
+        info["cx"] = (ext[0] + ext[1]) / 2.0
+        info["cy"] = (ext[2] + ext[3]) / 2.0
+        info["w_ft"] = ext[1] - ext[0]
+        info["d_ft"] = ext[3] - ext[2]
+        out.append(info)
+    return out
+
+
+def _side_extent(elems_f, ext_wall_ids, axis, side, perp_mid):
+    """(lo, hi, total_length) along ``axis`` of the active frame's exterior
+    walls that run along it on that side of the building, or None when the
+    side has no facade at this angle (it then gets no rows in this frame)."""
+    lo = hi = None
+    total = 0.0
+    for ei in elems_f:
+        wall = ei["element"]
+        if not isinstance(wall, Wall) or wall.Id.IntegerValue not in ext_wall_ids:
+            continue
+        try:
+            orient = wall.Orientation
+        except Exception:
+            continue
+        if axis == "x":
+            if abs(_ly(orient)) <= 0.7:
+                continue
+            wc = (ei["min_y"] + ei["max_y"]) / 2.0
+            a, b = ei["min_x"], ei["max_x"]
+        else:
+            if abs(_lx(orient)) <= 0.7:
+                continue
+            wc = (ei["min_x"] + ei["max_x"]) / 2.0
+            a, b = ei["min_y"], ei["max_y"]
+        if ("min" if wc < perp_mid else "max") != side:
+            continue
+        lo = a if lo is None else min(lo, a)
+        hi = b if hi is None else max(hi, b)
+        total += b - a
+    if lo is None:
+        return None
+    return lo, hi, total
+
+
+def _side_target(all_elems, ext_wall_ids, elems_f, axis, side, perp_mid):
+    """(lo, hi) along ``axis`` that every row on this side must span: from
+    corner to corner of the facade.
+
+    Starts from the side's own facade walls, then reaches out to the corners
+    made by the NEXT facades: every exterior wall (at any angle) that runs
+    across this side contributes the end nearest to this side, at its outer
+    face -- e.g. the top of the east wall is the NE corner of the north rows.
+    Only ends lying in this side's half of the building count, so a wider wing
+    at the far side cannot stretch the rows. On a square building this is the
+    same span as before."""
+    se = _side_extent(elems_f, ext_wall_ids, axis, side, perp_mid)
+    if se is None:
+        return None
+    lo, hi = se[0], se[1]
+    axis_vec = _to_world(1.0, 0.0, 0.0) if axis == "x" else _to_world(0.0, 1.0, 0.0)
+
+    def _along(q):
+        return _lx(q) if axis == "x" else _ly(q)
+
+    def _perp(q):
+        return _ly(q) if axis == "x" else _lx(q)
+
+    for ei in all_elems:
+        wall = ei["element"]
+        if not isinstance(wall, Wall) or wall.Id.IntegerValue not in ext_wall_ids:
+            continue
+        ln = _wall_line(wall)
+        if ln is None:
+            continue
+        w = _unit2(ln.Direction)
+        if w is None or abs(_dot2(w, axis_vec)) >= 0.7:
+            continue   # runs along this side, not across it
+        ends = [ln.GetEndPoint(0), ln.GetEndPoint(1)]
+        e = max(ends, key=_perp) if side == "max" else min(ends, key=_perp)
+        if (_perp(e) > perp_mid) != (side == "max"):
+            continue
+        try:
+            half = max(wall.Width, 0.0) / 2.0
+        except Exception:
+            half = 0.0
+        n = _unit2(wall.Orientation) or XYZ(0, 0, 0)
+        for sgn in (-1.0, 1.0):
+            c = _along(XYZ(e.X + n.X * half * sgn, e.Y + n.Y * half * sgn, 0))
+            lo = min(lo, c)
+            hi = max(hi, c)
+    return lo, hi
+
+
 # Tier number -> default offset from the outer exterior face (mm).
 GUIDE_TIER_OFFSETS = ((1, OFFSET_1_MM), (2, OFFSET_2_MM), (3, OFFSET_3_MM))
 
 
 def _create_guide_line(sp, axis, tier, side, c_min, c_max, perp, elev):
+    """Guide line in the ACTIVE frame (c along the axis, perp across it)."""
     if axis == "x":
-        p0 = XYZ(c_min, perp, elev)
-        p1 = XYZ(c_max, perp, elev)
+        p0 = _to_world(c_min, perp, elev)
+        p1 = _to_world(c_max, perp, elev)
     else:
-        p0 = XYZ(perp, c_min, elev)
-        p1 = XYZ(perp, c_max, elev)
+        p0 = _to_world(perp, c_min, elev)
+        p1 = _to_world(perp, c_max, elev)
+    fkey = _AD_FRAME["key"]
     ln = Line.CreateBound(p0, p1)
     # Detail curve (view-specific) instead of model line, so guides always show
     # in this plan regardless of level elevation / view range / crop / worksets.
     mc = doc.Create.NewDetailCurve(view, ln)
     # Durable tag = line style. Comments is also set as a best-effort fallback.
-    _apply_line_style(mc, _guide_style_name(axis, tier, side))
+    _apply_line_style(mc, _guide_style_name(axis, tier, side, fkey))
     p = mc.get_Parameter(BuiltInParameter.ALL_MODEL_INSTANCE_COMMENTS)
     if p is not None and not p.IsReadOnly:
-        p.Set(_guide_comment(axis, tier, side))
+        p.Set(_guide_comment(axis, tier, side, fkey))
     applied = _line_style_name(mc)
-    _glog(u"guide {}-t{}-{}: ({},{})->({},{}) z_mm={} style='{}'".format(
-        axis, tier, side,
+    _glog(u"guide {}-t{}-{}{}: ({},{})->({},{}) z_mm={} style='{}'".format(
+        axis, tier, side, u"-" + fkey if fkey else u"",
         int(round(ft_to_mm(p0.X))), int(round(ft_to_mm(p0.Y))),
         int(round(ft_to_mm(p1.X))), int(round(ft_to_mm(p1.Y))),
         int(round(ft_to_mm(elev))), applied))
@@ -2756,57 +3576,104 @@ def _create_guide_line(sp, axis, tier, side, c_min, c_max, perp, elev):
 
 
 def create_exterior_guides(all_elems, ext_wall_ids):
-    """Click 1: place three guide lines per axis on BOTH sides (all 4 sides)."""
+    """Click 1: three guide lines on every facade side, per facade angle.
+
+    Each wall angle in the facades is its own frame, so a rotated wing gets its
+    rows parallel to its own walls. Every side of the building is dimensioned
+    by ONE frame only: of the frames that have facade walls facing that way,
+    the one with the most wall length there. A few short walls at another
+    angle can therefore never put a second, skewed set of rows on a side."""
     sp, elev = _make_sketch_plane()
     created = 0
-    for axis in ("x", "y"):
-        geo = _exterior_tier_geometry(all_elems, ext_wall_ids, axis)
-        if not geo:
-            continue
-        for side in ("min", "max"):
+    frames = _exterior_frames(all_elems, ext_wall_ids)
+    _glog(u"facade frames (deg): {}".format(
+        [round(math.degrees(f), 3) for f in frames]))
+    cands = []   # [angle, axis, side, geo, outward world normal, wall length]
+    try:
+        for angle in frames:
+            _set_frame(angle)
+            elems_f = _frame_elems(all_elems, angle)
+            for axis in ("x", "y"):
+                bld = _building_extent(all_elems, ext_wall_ids, axis)
+                geo = _exterior_tier_geometry(elems_f, ext_wall_ids, axis, bld)
+                if not geo:
+                    continue
+                for side in ("min", "max"):
+                    se = _side_extent(elems_f, ext_wall_ids, axis, side,
+                                      geo["perp_mid"])
+                    if se is None:
+                        _glog(u"frame '{}' axis {} side {}: no facade, no rows".format(
+                            _AD_FRAME["key"], axis, side))
+                        continue
+                    sgn = -1.0 if side == "min" else 1.0
+                    normal = _to_world(0.0, sgn, 0.0) if axis == "x" \
+                        else _to_world(sgn, 0.0, 0.0)
+                    cands.append([angle, axis, side, geo, normal, se[2]])
+        for c in cands:
+            rivals = [o for o in cands if o is not c and o[0] != c[0]
+                      and _dot2(o[4], c[4]) > 0.7]
+            if any(o[5] > c[5] for o in rivals):
+                _glog(u"frame '{}' axis {} side {}: {} mm of wall loses this side "
+                      u"to another angle, no rows".format(
+                          _frame_key(c[0]), c[1], c[2], int(round(ft_to_mm(c[5])))))
+                continue
+            angle, axis, side, geo = c[0], c[1], c[2], c[3]
+            _set_frame(angle)
+            span = _side_target(all_elems, ext_wall_ids,
+                                _frame_elems(all_elems, angle), axis, side,
+                                geo["perp_mid"])
+            c_lo, c_hi = span if span else (geo["c_min"], geo["c_max"])
             for tier, off_mm in GUIDE_TIER_OFFSETS:
                 if side == "min":
                     perp = geo["guide_min"] - mm_to_ft(off_mm)
                 else:
                     perp = geo["guide_max"] + mm_to_ft(off_mm)
-                _create_guide_line(
-                    sp, axis, tier, side, geo["c_min"], geo["c_max"], perp, elev)
+                _create_guide_line(sp, axis, tier, side, c_lo, c_hi, perp, elev)
                 created += 1
+    finally:
+        _set_frame(0.0)
     return created
 
 
 def _find_guide_lines():
-    """Return existing guide lines as dicts (elem, axis, tier, perp).
+    """Return existing guide lines as dicts (elem, axis, tier, side, frame,
+    mid, perp).
 
-    ``perp`` is read from the line's current midpoint, so it reflects any move
-    the user made between click 1 and click 2.
+    ``perp`` (frame 0 only) and ``mid`` are read from the line's current
+    midpoint, so they reflect any move the user made before dimensioning.
+    ``frame`` is the facade-angle key ("" for the plain X/Y frame).
     """
     guides = []
     for ce in _collect_model_lines():
         axis = tier = side = None
-        # Primary tag: line style name  AUTODIM_GUIDE_<axis>_<tier>_<side>
+        fkey = u""
+        # Primary tag: line style name  AUTODIM_GUIDE_<axis>_<tier>_<side>[_<frame>]
         sn = _line_style_name(ce)
         if sn and sn.startswith(GUIDE_MARK + u"_"):
             rest = sn[len(GUIDE_MARK) + 1:].split(u"_")
-            if len(rest) == 3:
+            if len(rest) in (3, 4):
                 axis = rest[0]
                 try:
                     tier = int(rest[1])
                 except Exception:
                     tier = None
                 side = rest[2]
-        # Fallback tag: Comments  AUTODIM_GUIDE|<axis>|<tier>|<side>
+                if len(rest) == 4:
+                    fkey = rest[3]
+        # Fallback tag: Comments  AUTODIM_GUIDE|<axis>|<tier>|<side>[|<frame>]
         if axis is None:
             c = _get_comment(ce)
             if c and c.startswith(GUIDE_MARK + u"|"):
                 parts = c.split(u"|")
-                if len(parts) == 4:
+                if len(parts) in (4, 5):
                     axis = parts[1]
                     try:
                         tier = int(parts[2])
                     except Exception:
                         tier = None
                     side = parts[3]
+                    if len(parts) == 5:
+                        fkey = parts[4]
         if axis is None or tier is None:
             continue
         try:
@@ -2816,68 +3683,137 @@ def _find_guide_lines():
         except Exception:
             continue
         guides.append({"elem": ce, "axis": axis, "tier": tier,
-                       "side": side, "perp": perp})
+                       "side": side, "perp": perp, "mid": mid,
+                       "frame": fkey})
     return guides
 
 
 def dimension_along_guides(all_elems, ext_wall_ids, guides, dims_to_adjust):
-    """Click 2: place a dimension at each guide line's position (all sides)."""
+    """Click 2: place a dimension at each guide line's position (all sides),
+    each in the facade frame its guide was made for."""
     created = 0
     geo_cache = {}
     _seg_log_reset()
-    for g in guides:
-        axis = g["axis"]
-        if axis not in geo_cache:
-            geo_cache[axis] = _exterior_tier_geometry(
-                all_elems, ext_wall_ids, axis)
-        geo = geo_cache[axis]
-        if not geo:
-            continue
-        tier = g["tier"]
-        side = g.get("side")
-        if side not in ("min", "max"):
-            perp_mid = (geo["perp_min"] + geo["perp_max"]) / 2.0
-            side = "min" if g["perp"] < perp_mid else "max"
-        if tier == 1:
-            pairs = geo["tier1_max"] if side == "max" else geo["tier1_min"]
-        elif tier == 2:
-            pairs = geo["tier2_max"] if side == "max" else geo["tier2_min"]
-        else:
-            pairs = geo["overall"]
-        # Exterior rule: never dimension a wall thickness — drop thickness slivers.
-        raw_mm = [int(round(ft_to_mm(c))) for unused_r, c in
-                  sorted(pairs, key=lambda it: it[1])]
-        ttol = geo.get("thick_tol", mm_to_ft(330))
-        pairs = _drop_thickness_refs(pairs, ttol)
-        kept_mm = [int(round(ft_to_mm(c))) for unused_r, c in pairs]
-        segs_mm = [kept_mm[i + 1] - kept_mm[i] for i in range(len(kept_mm) - 1)]
-        _seg_log(u"axis={} tier={} side={} thick_tol_mm={} n_raw={} n_kept={}"
-                 u"\n  raw={}\n  kept={}\n  segs={}".format(
-                     axis, tier, side, int(round(ft_to_mm(ttol))),
-                     len(raw_mm), len(kept_mm), raw_mm, kept_mm, segs_mm))
-        if len(pairs) < 2:
-            continue
-        refs = [ref for ref, unused_coord in pairs]
-        perp = g["perp"]
-        if axis == "x":
-            a = XYZ(geo["c_min"], perp, 0)
-            b = XYZ(geo["c_max"], perp, 0)
-        else:
-            a = XYZ(perp, geo["c_min"], 0)
-            b = XYZ(perp, geo["c_max"], 0)
-        # Revit places dimension text on the +90deg side of the line direction.
-        # For the lower (bottom, axis-x min) string, drawing left->right puts the
-        # text on the building side; reverse it so the text sits away from the
-        # facade wall, matching the (already-correct) upper string.
-        if axis == "x" and side == "min":
-            p0, p1 = b, a
-        else:
-            p0, p1 = a, b
-        dim = make_dim(refs, p0, p1, "guide-t{}-{}-{}".format(
-            tier, axis, g.get("side", "")))
-        if dim:
-            dims_to_adjust.append(dim)
-            created += 1
+    frames = dict((_frame_key(f), f)
+                  for f in _exterior_frames(all_elems, ext_wall_ids))
+    elems_cache = {}
+    try:
+        for g in guides:
+            axis = g["axis"]
+            fkey = g.get("frame", u"")
+            if fkey not in frames:
+                _seg_log(u"axis={} tier={} frame={} SKIPPED: no facade at that "
+                         u"angle any more".format(axis, g["tier"], fkey))
+                continue
+            angle = frames[fkey]
+            _set_frame(angle)
+            if fkey not in elems_cache:
+                elems_cache[fkey] = _frame_elems(all_elems, angle)
+            elems_f = elems_cache[fkey]
+            if (fkey, axis) not in geo_cache:
+                geo_cache[(fkey, axis)] = _exterior_tier_geometry(
+                    elems_f, ext_wall_ids, axis,
+                    _building_extent(all_elems, ext_wall_ids, axis))
+            geo = geo_cache[(fkey, axis)]
+            if not geo:
+                continue
+            perp = _ly(g["mid"]) if axis == "x" else _lx(g["mid"])
+            tier = g["tier"]
+            side = g.get("side")
+            if side not in ("min", "max"):
+                perp_mid = (geo["perp_min"] + geo["perp_max"]) / 2.0
+                side = "min" if perp < perp_mid else "max"
+            if tier == 1:
+                pairs = geo["tier1_max"] if side == "max" else geo["tier1_min"]
+            elif tier == 2:
+                pairs = geo["tier2_max"] if side == "max" else geo["tier2_min"]
+            else:
+                pairs = geo["overall"]
+            # Every row on a side spans corner to corner (see _side_target).
+            # Where no wall edge sits at a corner (a curtain wall, or a corner
+            # made by a wall at another angle) a helper line is measured.
+            target = _side_target(all_elems, ext_wall_ids, elems_f, axis, side,
+                                  geo["perp_mid"])
+            pairs = list(pairs)
+            if tier == 3 and target:
+                # Overall = this side's corner-to-corner length; references
+                # beyond its corners belong to another part of the building.
+                ztol = mm_to_ft(ZERO_TOL_MM)
+                pairs = [it for it in pairs
+                         if target[0] - ztol <= it[1] <= target[1] + ztol]
+            n_help = 0
+            if target:
+                # A side with no referenceable edge at all (curtain wall only)
+                # still gets its length, between two helper lines.
+                ztol = mm_to_ft(ZERO_TOL_MM)
+                lo_c = min(c for unused_r, c in pairs) if pairs else target[1]
+                hi_c = max(c for unused_r, c in pairs) if pairs else target[0]
+                across = _to_world(0.0, 1.0, 0.0) if axis == "x" \
+                    else _to_world(1.0, 0.0, 0.0)
+                for c_end, short in ((target[0], target[0] < lo_c - ztol),
+                                     (target[1], target[1] > hi_c + ztol)):
+                    if not short:
+                        continue
+                    pairs.append((_NO_REF, c_end))
+                    n_help += 1
+                if n_help:
+                    pairs.sort(key=lambda it: it[1])
+            # Exterior rule: never dimension a wall thickness -- drop slivers.
+            raw_mm = [int(round(ft_to_mm(c))) for unused_r, c in
+                      sorted(pairs, key=lambda it: it[1])]
+            ttol = geo.get("thick_tol", mm_to_ft(330))
+            pairs = _drop_thickness_refs(pairs, ttol)
+            kept_mm = [int(round(ft_to_mm(c))) for unused_r, c in pairs]
+            segs_mm = [kept_mm[i + 1] - kept_mm[i] for i in range(len(kept_mm) - 1)]
+            _seg_log(u"axis={} tier={} side={} frame='{}' thick_tol_mm={} "
+                     u"end_helpers={} n_raw={} n_kept={}"
+                     u"\n  raw={}\n  kept={}\n  segs={}".format(
+                         axis, tier, side, fkey, int(round(ft_to_mm(ttol))),
+                         n_help, len(raw_mm), len(kept_mm), raw_mm, kept_mm,
+                         segs_mm))
+            if len(pairs) < 2:
+                continue
+            # Positions without a trustworthy reference (curtain walls, row
+            # ends at a corner of another angle) get an invisible helper line.
+            across = _to_world(0.0, 1.0, 0.0) if axis == "x" \
+                else _to_world(1.0, 0.0, 0.0)
+            style = None
+            refs = []
+            for ref, c in pairs:
+                if ref is _NO_REF:
+                    if style is None:
+                        style = _invisible_line_style()
+                    pt = _to_world(c, perp, 0) if axis == "x" \
+                        else _to_world(perp, c, 0)
+                    mc = _create_helper_line(pt, across, g["mid"].Z, style)
+                    if mc is None:
+                        continue
+                    ref = mc.GeometryCurve.Reference
+                refs.append(ref)
+            if len(refs) < 2:
+                continue
+            if axis == "x":
+                a = _to_world(geo["c_min"], perp, 0)
+                b = _to_world(geo["c_max"], perp, 0)
+            else:
+                a = _to_world(perp, geo["c_min"], 0)
+                b = _to_world(perp, geo["c_max"], 0)
+            # Revit places dimension text on the +90deg side of the line
+            # direction. For the lower (bottom, axis-x min) string, drawing
+            # left->right puts the text on the building side; reverse it so the
+            # text sits away from the facade wall, matching the upper string.
+            if axis == "x" and side == "min":
+                p0, p1 = b, a
+            else:
+                p0, p1 = a, b
+            dim = make_dim(refs, p0, p1, "guide-t{}-{}-{}{}".format(
+                tier, axis, g.get("side", ""), u"-" + fkey if fkey else u""))
+            _seg_log(u"  -> {}".format(u"created" if dim else u"REVIT REFUSED"))
+            if dim:
+                dims_to_adjust.append(dim)
+                created += 1
+    finally:
+        _set_frame(0.0)
     return created
 
 
@@ -2897,15 +3833,81 @@ def _iguide_comment(axis):
     return u"{}|{}".format(IGUIDE_MARK, axis)
 
 
+def _aligned_guide_dir(axis, pt, wall_infos):
+    """Direction for a guide clicked at pt.
+
+    A VERTICAL guide takes its angle from the vertical walls of the room you
+    clicked in: looking left and right from the click, the first wall running
+    vertical-ish on each side. A HORIZONTAL guide likewise from the
+    horizontal walls above and below. When the two sides disagree the nearer
+    wall wins; with none found the guide stays exactly vertical/horizontal.
+    Walls elsewhere (fences, planters, a slanted site wall) cannot tilt it."""
+    nominal = XYZ(0, 1, 0) if axis == "y" else XYZ(1, 0, 0)
+    across = XYZ(1, 0, 0) if axis == "y" else XYZ(0, 1, 0)
+    before = None   # (distance, wall dir) nearest wall on the - side
+    after = None    # ... and on the + side
+    for ei in wall_infos:
+        wall = ei["element"]
+        if not isinstance(wall, Wall):
+            continue
+        ln = _wall_line(wall)
+        if ln is None:
+            continue
+        a = ln.GetEndPoint(0)
+        b = ln.GetEndPoint(1)
+        w = _unit2(b - a)
+        if w is None or abs(_dot2(w, nominal)) < 0.7:
+            continue
+        denom = _cross2(across, w)
+        if abs(denom) < 1e-9:
+            continue
+        length = math.sqrt((b.X - a.X) ** 2 + (b.Y - a.Y) ** 2)
+        ap = a - pt
+        t = _cross2(ap, w) / denom
+        s_on = _cross2(ap, across) / denom
+        if s_on < 0 or s_on > length:
+            continue
+        w = w if _dot2(w, nominal) > 0 else w.Negate()
+        if t < 0 and (before is None or -t < before[0]):
+            before = (-t, w)
+        elif t >= 0 and (after is None or t < after[0]):
+            after = (t, w)
+    found = [x for x in (before, after) if x is not None]
+    if not found:
+        return nominal
+    found.sort(key=lambda x: x[0])
+    return found[0][1]
+
+
+def _clip_to_box(pt, d, min_x, max_x, min_y, max_y):
+    """(t_lo, t_hi) where the line pt + t*d is inside the box, or None."""
+    t_lo = -1e30
+    t_hi = 1e30
+    for p, dv, lo, hi in ((pt.X, d.X, min_x, max_x), (pt.Y, d.Y, min_y, max_y)):
+        if abs(dv) < 1e-12:
+            if p < lo or p > hi:
+                return None
+            continue
+        t1 = (lo - p) / dv
+        t2 = (hi - p) / dv
+        t_lo = max(t_lo, min(t1, t2))
+        t_hi = min(t_hi, max(t1, t2))
+    if t_hi - t_lo < 1e-6:
+        return None
+    return t_lo, t_hi
+
+
 def _create_interior_guide(axis, perp, lo, hi, elev):
+    """Axis-aligned interior guide (see _create_interior_guide_pts)."""
+    if axis == "y":
+        return _create_interior_guide_pts(axis, XYZ(perp, lo, elev), XYZ(perp, hi, elev))
+    return _create_interior_guide_pts(axis, XYZ(lo, perp, elev), XYZ(hi, perp, elev))
+
+
+def _create_interior_guide_pts(axis, p0, p1):
     """Create one interior guide line in its own transaction, so it appears on
     the canvas the moment the user clicks rather than at the end of the run."""
-    if axis == "y":
-        p0 = XYZ(perp, lo, elev)
-        p1 = XYZ(perp, hi, elev)
-    else:
-        p0 = XYZ(lo, perp, elev)
-        p1 = XYZ(hi, perp, elev)
+    perp = p0.X if axis == "y" else p0.Y
     t = Transaction(doc, u"AutoDimension interior guide")
     t.Start()
     try:
@@ -2974,11 +3976,18 @@ def pick_and_create_interior_guides(all_elems):
             if pt is None:
                 break
             n_points += 1
-            perp = pt.X if axis == "y" else pt.Y
-            if axis == "y":
-                ok = _create_interior_guide(axis, perp, min_y, max_y, elev)
-            else:
-                ok = _create_interior_guide(axis, perp, min_x, max_x, elev)
+            # Square to the nearest wall, spanning the building.
+            d = _aligned_guide_dir(axis, pt, all_elems)
+            span = _clip_to_box(pt, d, min_x, max_x, min_y, max_y)
+            if span is None:
+                half = math.sqrt((max_x - min_x) ** 2 + (max_y - min_y) ** 2) / 2.0
+                span = (-half, half)
+            p0 = XYZ(pt.X + d.X * span[0], pt.Y + d.Y * span[0], elev)
+            p1 = XYZ(pt.X + d.X * span[1], pt.Y + d.Y * span[1], elev)
+            _glog(u"interior guide axis {} at ({},{}) dir=({:.4f},{:.4f})".format(
+                axis, int(round(ft_to_mm(pt.X))), int(round(ft_to_mm(pt.Y))),
+                d.X, d.Y))
+            ok = _create_interior_guide_pts(axis, p0, p1)
             if ok:
                 created += 1
                 n_axis += 1
@@ -3059,16 +4068,20 @@ def _find_interior_guides():
             crv = ce.GeometryCurve
             mid = crv.Evaluate(0.5, True)
             perp = mid.Y if axis == "x" else mid.X
+            p0 = crv.GetEndPoint(0)
+            p1 = crv.GetEndPoint(1)
         except Exception:
             continue
-        guides.append({"elem": ce, "axis": axis, "perp": perp})
+        guides.append({"elem": ce, "axis": axis, "perp": perp,
+                       "p0": p0, "p1": p1})
     return guides
 
 
 def dimension_along_interior_guides(all_elems, guides, dims_to_adjust):
-    """Create an interior dimension along each interior guide line, reusing the
-    existing per-line wall-crossing logic (_interior_dimension_at_point)."""
+    """Create an interior dimension along each interior guide line, in the
+    guide's own direction and over its own length (_interior_chain)."""
     created = 0
+    del _AD_INT_SKIPPED[:]
     _seg_log(u"--- interior guides found: {} ---".format(len(guides)))
     seed_tol = mm_to_ft(30)
 
@@ -3080,26 +4093,44 @@ def dimension_along_interior_guides(all_elems, guides, dims_to_adjust):
     # skip. If the user left the single seed where it is, it IS the request.
     moved_axes = set(g["axis"] for g in guides if not _is_seed(g["axis"], g["perp"]))
 
-    done_perp = {"x": [], "y": []}
+    # Lines already dimensioned, as (plan direction, offset along its normal).
+    # The direction's sign is canonical so a guide drawn backwards still matches.
+    done_lines = []
+    same_dir_sin = math.sin(math.radians(0.5))
     for i, g in enumerate(guides):
         axis = g["axis"]
         perp = g["perp"]
-        if _is_seed(axis, perp) and axis in moved_axes:
+        p0 = g.get("p0")
+        p1 = g.get("p1")
+        d = _unit2(p1 - p0) if p0 is not None and p1 is not None else None
+        if d is None:
+            continue
+        if d.X < -1e-9 or (abs(d.X) <= 1e-9 and d.Y < 0):
+            d = d.Negate()
+            p0, p1 = p1, p0
+        # A guide the user rotated is never a leftover seed.
+        is_axis = abs(d.Y) < 1e-6 if axis == "x" else abs(d.X) < 1e-6
+        if is_axis and _is_seed(axis, perp) and axis in moved_axes:
             _seg_log(u"int guide #{} axis={} perp_mm={} SKIPPED (leftover copy seed)".format(
                 i + 1, axis, int(round(ft_to_mm(perp)))))
             continue
         # De-duplicate guides landing on the same line (e.g. a copy dropped on top
         # of another), so the same interior dimension is not created twice.
-        if any(abs(perp - p) <= seed_tol for p in done_perp.get(axis, [])):
+        n_perp = XYZ(-d.Y, d.X, 0)
+        offset = _dot2(p0, n_perp)
+        if any(abs(_cross2(d, dd)) <= same_dir_sin and abs(offset - oo) <= seed_tol
+               for dd, oo in done_lines):
             _seg_log(u"int guide #{} axis={} perp_mm={} SKIPPED (duplicate line)".format(
                 i + 1, axis, int(round(ft_to_mm(perp)))))
             continue
-        done_perp[axis].append(perp)
-        _seg_log(u"int guide #{} axis={} perp_mm={}".format(
-            i + 1, axis, int(round(ft_to_mm(perp)))))
-        point = XYZ(0, perp, 0) if axis == "x" else XYZ(perp, 0, 0)
-        created += _interior_dimension_at_point(
-            point, axis, all_elems, dims_to_adjust, i + 1)
+        done_lines.append((d, offset))
+        seg_len = math.sqrt((p1.X - p0.X) ** 2 + (p1.Y - p0.Y) ** 2)
+        _seg_log(u"int guide #{} axis={} perp_mm={} dir=({:.4f},{:.4f}) len_mm={}".format(
+            i + 1, axis, int(round(ft_to_mm(perp))), d.X, d.Y,
+            int(round(ft_to_mm(seg_len)))))
+        created += _interior_chain(
+            XYZ(p0.X, p0.Y, 0), d, seg_len, all_elems, dims_to_adjust,
+            u"guide-{}".format(i + 1), p0.Z)
     return created
 
 
@@ -3814,10 +4845,14 @@ def create_all_dimensions(notify=True):
         return
 
     if notify:
-        forms.alert(
-            u"Created {} exterior + {} interior dimensions.".format(
-                n_ext, n_int),
-            title=__title__)
+        msg = u"Created {} exterior + {} interior dimensions.".format(
+            n_ext, n_int)
+        if _AD_INT_SKIPPED:
+            msg += u"\n\n{} interior guide(s) made no dimension:".format(
+                len(_AD_INT_SKIPPED))
+            for label, reason in _AD_INT_SKIPPED:
+                msg += u"\n  {}: {}".format(label, reason)
+        forms.alert(msg, title=__title__)
 
 
 def _cleanup_guides_only():
