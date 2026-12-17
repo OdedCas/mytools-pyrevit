@@ -1549,30 +1549,12 @@ def _autodim_dim_type_id():
     return None
 
 
-def _dim_references_grid(d):
-    """True if the dimension measures at least one grid (a grid dimension)."""
-    try:
-        refs = d.References
-        if refs is None:
-            return False
-        for r in refs:
-            try:
-                el = doc.GetElement(r.ElementId)
-            except Exception:
-                el = None
-            if isinstance(el, Grid):
-                return True
-    except Exception:
-        pass
-    return False
-
-
 def _delete_previous_autodim():
-    """Remove wall/opening dimensions and opening-height notes so successive runs
-    do not stack overlapping strings. A dimension is removed when it is our
-    AUTODIM type OR when it references no grid (i.e. it measures walls/openings --
-    the kind this tool makes, including untagged ones from older runs). Grid
-    dimensions are always kept, and model lines are left untouched."""
+    """Remove this tool's dimensions and opening-height notes so successive runs
+    do not stack overlapping strings. A dimension is removed ONLY when its type
+    name starts with AUTODIM, the tag make_dim puts on everything it places.
+    Every other dimension is kept, because it may have been placed by hand. That
+    includes untagged ones from very old runs: delete those manually once."""
     try:
         for d in list(FilteredElementCollector(doc, view.Id)
                       .OfClass(Dimension).ToElements()):
@@ -1583,7 +1565,7 @@ def _delete_previous_autodim():
                         AUTODIM_DIM_TYPE_NAME)
                 except Exception:
                     is_autodim = False
-                if is_autodim or not _dim_references_grid(d):
+                if is_autodim:
                     doc.Delete(d.Id)
             except Exception:
                 continue
