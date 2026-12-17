@@ -56,6 +56,15 @@ try:
 except Exception:
     _UNITS_API = False
 
+try:
+    # Shift state for placing interior guides. Guarded: without it placement
+    # falls back to separate vertical and horizontal phases.
+    clr.AddReference("System.Windows.Forms")
+    from System.Windows.Forms import Control, Keys
+    _SHIFT_API = True
+except Exception:
+    _SHIFT_API = False
+
 from Autodesk.Revit.UI import ExternalEvent, IExternalEventHandler
 from Autodesk.Revit.UI.Selection import ObjectType
 from pyrevit import forms, script, revit
@@ -154,9 +163,9 @@ OPENING_NOTE_UNITS = "cm"
 OPENING_NOTE_TEXT_MM = 1.7
 
 # Click the interior guides into place instead of seeding two at the building
-# centre: left click drops one, right-click/Esc ends vertical placement and
-# starts horizontal, a second cancel finishes. Set False for the old two-seed
-# copy/move behaviour.
+# centre: click drops a vertical one, Shift+click a horizontal one, in any
+# order; right-click/Esc finishes. Set False for the old two-seed copy/move
+# behaviour.
 INTERACTIVE_INTERIOR_GUIDES = True
 
 # Find exterior walls by flood-filling the building footprint instead of the
@@ -3907,12 +3916,18 @@ def _create_interior_guide_pts(axis, p0, p1):
         return False
 
 
+def _shift_held():
+    """True when Shift was down for the click PickPoint just returned."""
+    return (Control.ModifierKeys & Keys.Shift) == Keys.Shift
+
+
 def pick_and_create_interior_guides(all_elems):
     """Click the interior guides into place, drawing each one immediately.
 
-    Phase 1 places VERTICAL guides, phase 2 HORIZONTAL ones. Left click drops a
-    guide (drawn at once); Esc -- or right-click then Cancel on Revit's context
-    menu -- ends the phase. Ending phase 2 leaves placement.
+    Click drops a VERTICAL guide, Shift+click a HORIZONTAL one, in any order,
+    each drawn at once. Esc -- or right-click then Cancel on Revit's context
+    menu -- finishes. If the Shift state cannot be read, placement falls back to
+    a vertical phase then a horizontal one, with Esc ending each.
 
     Must run in a command context with NO transaction open: PickPoint cannot be
     called inside a transaction, nor from the modeless window at all. Each guide
@@ -3940,11 +3955,18 @@ def pick_and_create_interior_guides(all_elems):
 
     created = 0
     # axis "y" = vertical line (spans Y, positioned by X); "x" = horizontal.
-    phases = (
-        ("y", u"VERTICAL interior guides: click to place, Esc when done"),
-        ("x", u"HORIZONTAL interior guides: click to place, Esc when done"),
-    )
-    for axis, prompt in phases:
+    # None = the Shift key decides per click.
+    if _SHIFT_API:
+        phases = (
+            (None, u"Interior guides: click = VERTICAL, Shift+click = "
+                   u"HORIZONTAL, Esc when done"),
+        )
+    else:
+        phases = (
+            ("y", u"VERTICAL interior guides: click to place, Esc when done"),
+            ("x", u"HORIZONTAL interior guides: click to place, Esc when done"),
+        )
+    for phase_axis, prompt in phases:
         n_axis = 0
         n_points = 0
         while True:
@@ -3957,6 +3979,10 @@ def pick_and_create_interior_guides(all_elems):
                 break
             if pt is None:
                 break
+            axis = phase_axis
+            if axis is None:
+                # Read straight after the pick, before anything else runs.
+                axis = "x" if _shift_held() else "y"
             n_points += 1
             # Square to the nearest wall, spanning the building.
             d = _aligned_guide_dir(axis, pt, all_elems)
@@ -3976,7 +4002,7 @@ def pick_and_create_interior_guides(all_elems):
         # points vs placed: if they match but you clicked more times than that,
         # the extra clicks were swallowed by Revit before reaching PickPoint.
         _glog(u"interior guides axis {}: {} points picked, {} placed".format(
-            axis, n_points, n_axis))
+            phase_axis or u"x/y", n_points, n_axis))
 
     # Every line here is an explicit request, so there is no seed to skip later.
     _AD_INT_SEEDS["x"] = []
